@@ -4,11 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       minutes:
-        description: "How many minutes to let the VM run (max ~330)"
-        default: "120"
+        description: "Max minutes to watch the VM (it stops earlier if the guest halts)"
+        default: "30"
       shot_interval:
         description: "Seconds between screenshots"
-        default: "60"
+        default: "10"
+      firmware:
+        description: "UEFI firmware: diag (traces LoadImage/ExitBootServices/ResetSystem to serial) or production"
+        type: choice
+        options: [diag, production]
+        default: diag
       ffu_url:
         description: "Direct URL of a .zip or .ffu (empty = the default FFU_URL below)"
         default: ""
@@ -131,12 +136,13 @@ jobs:
                   if not alive(pid): print('runner script ended before QEMU came up'); sys.exit(0)
                   time.sleep(10)
           if q is None: print('QMP never came up'); sys.exit(0)
-          n = 0; last = None
+          n = 0; last = None; halted = 0
           deadline = time.time() + minutes * 60
           while time.time() < deadline:
               try:
                   st = q.cmd('query-status')
                   log.write(f'{time.strftime("%H:%M:%S")} {json.dumps(st)}\n')
+                  halted = halted + 1 if st.get('return', {}).get('status') != 'running' else 0
                   ppm = os.path.abspath(os.path.join(outdir, 'tmp.ppm')).replace('\\', '/')
                   r = q.cmd('screendump', {'filename': ppm})
                   if 'error' in r: log.write(f'screendump error {r}\n')
@@ -147,6 +153,8 @@ jobs:
                           im = Image.open(ppm); im = im.resize((im.width // 2, im.height // 2))
                           im.save(os.path.join(outdir, f'shot_{n:04d}_{int((time.time()-t0)/60):03d}min.png'))
                       os.remove(ppm)
+                  if halted >= 3:
+                      log.write('guest halted (shutdown/reset requested); stopping the watcher\n'); break
               except Exception as e:
                   log.write(f'{time.strftime("%H:%M:%S")} qmp lost: {e!r}\n')
                   q.close()
@@ -158,7 +166,7 @@ jobs:
           '@ | Set-Content -Encoding UTF8 watcher.py
           python -m pip install --quiet pillow
 
-      - name: Boot Windows 10 Mobile and watch it
+      - name: Build the disk image (FFU -> raw SD image + offline fixes, no launch)
         shell: pwsh
         run: |
           $ffu = (Get-ChildItem ffu\*.ffu | Select-Object -First 1).FullName
@@ -166,14 +174,35 @@ jobs:
           # Windows PowerShell 5.1 must not inherit pwsh 7's PSModulePath (else Get-FileHash etc. go missing)
           $savedModulePath = $env:PSModulePath
           Remove-Item Env:PSModulePath
-          $proc = Start-Process "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -PassThru -WindowStyle Hidden `
-            -RedirectStandardOutput "$run\runner-out.log" -RedirectStandardError "$run\runner-err.log" `
-            -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"$run\Lumia950-QEMU.ps1",'-Ffu',"`"$ffu`"",'-Display','sdl'
+          $proc = Start-Process "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -Wait -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput "$run\build-out.log" -RedirectStandardError "$run\build-err.log" `
+            -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"$run\Lumia950-QEMU.ps1",'-Ffu',"`"$ffu`"",'-Display','sdl','-NoLaunch'
           $env:PSModulePath = $savedModulePath
+          Get-Content "$run\build-out.log" -Tail 25
+          if ($proc.ExitCode -ne 0) { Get-Content "$run\build-err.log" -ErrorAction SilentlyContinue; throw "image build failed ($($proc.ExitCode))" }
+
+      - name: Boot Windows 10 Mobile and watch it
+        shell: pwsh
+        run: |
+          $run = (Resolve-Path run).Path
+          $work = "$run\work"
+          $qemu = "$work\tools\qemu-6.2.0-winrt-v3\qemu-system-arm.exe"
+          $fwName = if ('${{ inputs.firmware }}' -eq 'production') { 'QEMU_EFI_W10M_1440x2560.fd' } else { 'QEMU_EFI_W10M_1440x2560_DIAG.fd' }
+          $fw = "$run\firmware\$fwName"
+          $rtc = (Get-Content "$work\RM1104-sdcard.json" -Raw | ConvertFrom-Json).Rtc
+          "firmware=$fwName rtc=$rtc"
+          $qargs = @('-M','virt,highmem=off','-cpu','cortex-a15','-smp','1','-m','2048',
+            '-accel','tcg,thread=multi','-bios',$fw,'-device','VGA','-device','usb-kbd,id=kbd','-device','usb-tablet,id=mice','-nic','none',
+            '-drive',"id=phone,if=sd,format=raw,cache=writeback,file=$work\RM1104-sdcard.img",
+            '-rtc',"base=$rtc,clock=vm",'-serial',"file:$work\serial-boot.log",'-display','none',
+            '-qmp','tcp:127.0.0.1:49552,server=on,wait=off',
+            '-no-reboot','-no-shutdown','-d','unimp,guest_errors','-D',"$work\qemu-debug.log")
+          $proc = Start-Process $qemu -ArgumentList $qargs -PassThru -WindowStyle Hidden -RedirectStandardError "$work\qemu-stderr.log"
           python watcher.py screens ${{ inputs.minutes }} ${{ inputs.shot_interval }} $proc.Id
           Get-Process qemu-system-arm -ErrorAction SilentlyContinue | Stop-Process -Force
-          Start-Sleep 5
-          Get-Content "$run\runner-out.log" -Tail 60 -ErrorAction SilentlyContinue
+          Start-Sleep 3
+          "--- serial tail ---"
+          Get-Content "$work\serial-boot.log" -Tail 80 -ErrorAction SilentlyContinue
 
       - name: Upload logs and screenshots
         if: always()
@@ -184,6 +213,6 @@ jobs:
             screens/
             run/work/*.log
             run/work/*.txt
-            run/runner-out.log
-            run/runner-err.log
+            run/build-out.log
+            run/build-err.log
           if-no-files-found: warn
