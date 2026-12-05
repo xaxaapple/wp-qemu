@@ -164,7 +164,54 @@ jobs:
               time.sleep(interval)
           print('watcher finished, screenshots:', n)
           '@ | Set-Content -Encoding UTF8 watcher.py
-          python -m pip install --quiet pillow
+          python -m pip install --quiet pillow pyfatfs "setuptools<82"
+
+      - name: Write EFIESP helper
+        shell: pwsh
+        run: |
+          @'
+          import sys, os, struct, shutil
+          from pyfatfs.PyFatFS import PyFatFS
+          img = sys.argv[1]
+          def esp_region():
+              with open(img, 'rb') as f:
+                  f.seek(512); h = f.read(92)
+                  lba, n, sz = struct.unpack('<QII', h[72:88])
+                  f.seek(lba * 512)
+                  for _ in range(n):
+                      e = f.read(sz)
+                      if e[:16] == b'\0' * 16: continue
+                      name = e[56:128].decode('utf-16le').rstrip('\0')
+                      first, last = struct.unpack('<QQ', e[32:48])
+                      if name == 'EFIESP': return first * 512, (last - first + 1) * 512
+              raise SystemExit('EFIESP not found')
+          off, size = esp_region()
+          tmp = 'esp_tmp.img'
+          with open(img, 'rb') as f, open(tmp, 'wb') as o:
+              f.seek(off); o.write(f.read(size))
+          if sys.argv[2] == 'patch':
+              fs = PyFatFS(tmp, preserve_case=True)
+              d = '/WINDOWS/SYSTEM32/BOOT'
+              fs.writetext(d + '/UEFIChargingLogToDisplay.txt', '1')   # makes mobilestartup print its charge/boot log on screen
+              fs.close()
+              with open(img, 'r+b') as f, open(tmp, 'rb') as o:
+                  f.seek(off); f.write(o.read())
+              print('EFIESP patched: UEFIChargingLogToDisplay.txt added')
+          else:
+              out = sys.argv[3]; os.makedirs(out, exist_ok=True)
+              shutil.copy(tmp, os.path.join(out, 'efiesp.img'))
+              fs = PyFatFS(tmp, preserve_case=True)
+              for root in ('/', '/WINDOWS/SYSTEM32', '/WINDOWS/SYSTEM32/BOOT', '/EFI/Microsoft/Boot'):
+                  try:
+                      for name in fs.listdir(root):
+                          path = root.rstrip('/') + '/' + name
+                          if name.lower().endswith(('.txt', '.log', '.bin', '.dat')) and fs.isfile(path) and fs.getsize(path) < 2_000_000:
+                              with open(os.path.join(out, root.strip('/').replace('/', '_') + '_' + name), 'wb') as o:
+                                  o.write(fs.readbytes(path))
+                  except Exception as e: print('skip', root, e)
+              fs.close(); print('EFIESP dumped to', out)
+          os.remove(tmp)
+          '@ | Set-Content -Encoding UTF8 esp_tool.py
 
       - name: Build the disk image (FFU -> raw SD image + offline fixes, no launch)
         shell: pwsh
@@ -180,6 +227,7 @@ jobs:
           $env:PSModulePath = $savedModulePath
           Get-Content "$run\build-out.log" -Tail 25
           if ($proc.ExitCode -ne 0) { Get-Content "$run\build-err.log" -ErrorAction SilentlyContinue; throw "image build failed ($($proc.ExitCode))" }
+          python esp_tool.py "$run\work\RM1104-sdcard.img" patch
 
       - name: Boot Windows 10 Mobile and watch it
         shell: pwsh
@@ -204,6 +252,13 @@ jobs:
           "--- serial tail ---"
           Get-Content "$work\serial-boot.log" -Tail 80 -ErrorAction SilentlyContinue
 
+      - name: Dump EFIESP after the run
+        if: always()
+        shell: pwsh
+        run: |
+          $run = (Resolve-Path run).Path
+          if (Test-Path "$run\work\RM1104-sdcard.img") { python esp_tool.py "$run\work\RM1104-sdcard.img" dump efiesp-after }
+
       - name: Upload logs and screenshots
         if: always()
         uses: actions/upload-artifact@v4
@@ -211,6 +266,7 @@ jobs:
           name: boot-results
           path: |
             screens/
+            efiesp-after/
             run/work/*.log
             run/work/*.txt
             run/build-out.log
