@@ -131,9 +131,13 @@ jobs:
         run: |
           $ffu = (Get-ChildItem ffu\*.ffu | Select-Object -First 1).FullName
           $run = (Resolve-Path run).Path
-          $proc = Start-Process powershell.exe -PassThru -WindowStyle Hidden `
+          # Windows PowerShell 5.1 must not inherit pwsh 7's PSModulePath (else Get-FileHash etc. go missing)
+          $savedModulePath = $env:PSModulePath
+          Remove-Item Env:PSModulePath
+          $proc = Start-Process "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -PassThru -WindowStyle Hidden `
             -RedirectStandardOutput "$run\runner-out.log" -RedirectStandardError "$run\runner-err.log" `
             -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"$run\Lumia950-QEMU.ps1",'-Ffu',"`"$ffu`"",'-Display','sdl'
+          $env:PSModulePath = $savedModulePath
           python watcher.py screens ${{ inputs.minutes }} ${{ inputs.shot_interval }} $proc.Id
           Get-Process qemu-system-arm -ErrorAction SilentlyContinue | Stop-Process -Force
           Start-Sleep 5
