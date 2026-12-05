@@ -1,0 +1,560 @@
+name: Lumia 950 boot test (Windows 10 Mobile in QEMU)
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Max minutes to watch the VM (it stops earlier if the guest halts)"
+        default: "30"
+      shot_interval:
+        description: "Seconds between screenshots"
+        default: "10"
+      firmware:
+        description: "UEFI firmware: diag (traces LoadImage/ExitBootServices/ResetSystem to serial) or production"
+        type: choice
+        options: [diag, production]
+        default: diag
+      ffu_url:
+        description: "Direct URL of a .zip or .ffu (empty = the default FFU_URL below)"
+        default: ""
+      rebuild_firmware:
+        description: "Build the UEFI firmware from source with the fake-battery driver (false = use the prebuilt one from the repo)"
+        type: boolean
+        default: true
+
+env:
+  FFU_URL: https://github.com/xaxaapple/Fffuuu/releases/download/G/partsRM1104_1078.0017.10586.13053.15482.02FAFD_retail_prod_signed.zip.001
+
+jobs:
+  firmware:
+    if: ${{ inputs.rebuild_firmware }}
+    runs-on: ubuntu-latest
+    container: ubuntu:20.04
+    timeout-minutes: 90
+    steps:
+      - name: Install build tools
+        shell: bash
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq git ca-certificates build-essential uuid-dev nasm acpica-tools python2 python-is-python2 python3 gcc-arm-linux-gnueabihf
+
+      - name: Get edk2-winrt and the Blai234 patch (pinned commits)
+        shell: bash
+        run: |
+          git clone -q --filter=blob:none -b winrt https://github.com/driver1998/edk2-winrt edk2
+          git -C edk2 checkout -q 9ef33b4
+          git clone -q https://github.com/Blai234/windows10m w10m
+          git -C w10m checkout -q 2c09a4cad97fc434394efa82bcf06064e3c7b786
+          cd edk2
+          git apply --ignore-whitespace ../w10m/firmware/edk2-winrt-1440x2560.patch
+
+      - name: Add the fake EFI_BATTERY_CHARGING_PROTOCOL driver (and the trace driver for diag)
+        shell: bash
+        run: |
+          cd edk2
+          mkdir -p ArmVirtPkg/Drivers/W10mBatteryDxe
+          cat > ArmVirtPkg/Drivers/W10mBatteryDxe/W10mBatteryDxe.c <<'EOF_C'
+          /** @file
+            A fake EFI_BATTERY_CHARGING_PROTOCOL for running Windows 10 Mobile under QEMU.
+
+            Windows 10 Mobile's mobilestartup.efi runs its UEFI battery charging stage
+            before it starts winload. It looks up the EFI_BATTERY_CHARGING_PROTOCOL
+            (documented by Microsoft in the Windows 10 Mobile bring-up guide); when the
+            protocol is missing it logs "Failed to locate charging protocol", fails its
+            charging initialisation and shuts the machine down. QEMU has no battery and
+            no SoC charger, so this driver publishes the protocol and reports a fully
+            charged battery on a connected power source, which lets the boot flow go on.
+
+            SPDX-License-Identifier: BSD-2-Clause-Patent
+          **/
+
+          #include <Uefi.h>
+          #include <Library/BaseLib.h>
+          #include <Library/DebugLib.h>
+          #include <Library/UefiBootServicesTableLib.h>
+
+          // {840CB643-8198-428a-A8B3-A072CE57CDB9}
+          #define EFI_BATTERY_CHARGING_PROTOCOL_GUID \
+            { 0x840cb643, 0x8198, 0x428a, { 0xa8, 0xb3, 0xa0, 0x72, 0xce, 0x57, 0xcd, 0xb9 } }
+
+          #define EFI_BATTERY_CHARGING_PROTOCOL_REVISION  0x00010002
+
+          typedef struct _EFI_BATTERY_CHARGING_PROTOCOL EFI_BATTERY_CHARGING_PROTOCOL;
+
+          typedef
+          EFI_STATUS
+          (EFIAPI *EFI_BATTERY_CHARGING_GET_BATTERY_STATUS) (
+            IN  EFI_BATTERY_CHARGING_PROTOCOL  *This,
+            OUT UINT32                         *StateOfCharge,
+            OUT UINT32                         *RatedCapacity,
+            OUT INT32                          *ChargeCurrent
+            );
+
+          typedef
+          EFI_STATUS
+          (EFIAPI *EFI_BATTERY_CHARGING_CHARGE_BATTERY) (
+            IN EFI_BATTERY_CHARGING_PROTOCOL  *This,
+            IN UINT32                         MaximumCurrent,
+            IN UINT32                         TargetStateOfCharge,
+            IN VOID                           *CompletionToken
+            );
+
+          typedef
+          EFI_STATUS
+          (EFIAPI *EFI_BATTERY_CHARGING_GET_BATTERY_INFORMATION) (
+            IN  EFI_BATTERY_CHARGING_PROTOCOL  *This,
+            OUT UINT32                         *StateOfCharge,
+            OUT INT32                          *CurrentIntoBattery,
+            OUT UINT32                         *BatteryTerminalVoltage,
+            OUT INT32                          *BatteryTemperature,
+            OUT UINT32                         *USBCableVoltage,
+            OUT UINT32                         *USBCableCurrent
+            );
+
+          //
+          // Member order follows Microsoft's documented layout.
+          //
+          struct _EFI_BATTERY_CHARGING_PROTOCOL {
+            EFI_BATTERY_CHARGING_GET_BATTERY_STATUS        GetBatteryStatus;
+            EFI_BATTERY_CHARGING_CHARGE_BATTERY            ChargeBattery;
+            UINT32                                         Revision;
+            EFI_BATTERY_CHARGING_GET_BATTERY_INFORMATION   GetBatteryInformation;
+          };
+
+          STATIC EFI_GUID  mBatteryChargingGuid = EFI_BATTERY_CHARGING_PROTOCOL_GUID;
+
+          EFI_STATUS
+          EFIAPI
+          BattGetBatteryStatus (
+            IN  EFI_BATTERY_CHARGING_PROTOCOL  *This,
+            OUT UINT32                         *StateOfCharge,
+            OUT UINT32                         *RatedCapacity,
+            OUT INT32                          *ChargeCurrent
+            )
+          {
+            if ((StateOfCharge == NULL) || (RatedCapacity == NULL) || (ChargeCurrent == NULL)) {
+              return EFI_INVALID_PARAMETER;
+            }
+            *StateOfCharge = 100;      // percent
+            *RatedCapacity = 3000;     // mAh
+            *ChargeCurrent = 0;        // neither charging nor discharging
+            return EFI_SUCCESS;
+          }
+
+          EFI_STATUS
+          EFIAPI
+          BattGetBatteryInformation (
+            IN  EFI_BATTERY_CHARGING_PROTOCOL  *This,
+            OUT UINT32                         *StateOfCharge,
+            OUT INT32                          *CurrentIntoBattery,
+            OUT UINT32                         *BatteryTerminalVoltage,
+            OUT INT32                          *BatteryTemperature,
+            OUT UINT32                         *USBCableVoltage,
+            OUT UINT32                         *USBCableCurrent
+            )
+          {
+            if ((StateOfCharge == NULL) || (CurrentIntoBattery == NULL) ||
+                (BatteryTerminalVoltage == NULL) || (BatteryTemperature == NULL) ||
+                (USBCableVoltage == NULL) || (USBCableCurrent == NULL)) {
+              return EFI_INVALID_PARAMETER;
+            }
+            *StateOfCharge          = 100;     // percent
+            *CurrentIntoBattery     = 0;       // mA
+            *BatteryTerminalVoltage = 4200;    // mV
+            *BatteryTemperature     = 2981;    // tenths of a Kelvin (about 25 C)
+            *USBCableVoltage        = 5000;    // mV, a charger is "connected"
+            *USBCableCurrent        = 500;     // mA
+            return EFI_SUCCESS;
+          }
+
+          EFI_STATUS
+          EFIAPI
+          BattChargeBattery (
+            IN EFI_BATTERY_CHARGING_PROTOCOL  *This,
+            IN UINT32                         MaximumCurrent,
+            IN UINT32                         TargetStateOfCharge,
+            IN VOID                           *CompletionToken
+            )
+          {
+            //
+            // The battery is already full; nothing to do. mobilestartup should not get
+            // here when the state of charge is 100%.
+            //
+            return EFI_SUCCESS;
+          }
+
+          STATIC EFI_BATTERY_CHARGING_PROTOCOL  mBattery = {
+            BattGetBatteryStatus,
+            BattChargeBattery,
+            EFI_BATTERY_CHARGING_PROTOCOL_REVISION,
+            BattGetBatteryInformation
+          };
+
+          EFI_STATUS
+          EFIAPI
+          W10mBatteryEntry (
+            IN EFI_HANDLE        ImageHandle,
+            IN EFI_SYSTEM_TABLE  *SystemTable
+            )
+          {
+            EFI_HANDLE  Handle;
+
+            Handle = NULL;
+            return gBS->InstallProtocolInterface (
+                          &Handle,
+                          &mBatteryChargingGuid,
+                          EFI_NATIVE_INTERFACE,
+                          &mBattery
+                          );
+          }
+          EOF_C
+          cat > ArmVirtPkg/Drivers/W10mBatteryDxe/W10mBatteryDxe.inf <<'EOF_INF'
+          ## @file
+          #  A fake EFI_BATTERY_CHARGING_PROTOCOL (fully charged battery, charger
+          #  connected) so Windows 10 Mobile mobilestartup.efi does not shut the machine
+          #  down in its charging stage under QEMU.
+          #
+          #  SPDX-License-Identifier: BSD-2-Clause-Patent
+          ##
+
+          [Defines]
+            INF_VERSION                    = 0x00010005
+            BASE_NAME                      = W10mBatteryDxe
+            FILE_GUID                      = 3C5A9E0B-6D2F-4B8A-9A41-7E2D5C8B1F36
+            MODULE_TYPE                    = DXE_DRIVER
+            VERSION_STRING                 = 1.0
+            ENTRY_POINT                    = W10mBatteryEntry
+
+          [Sources]
+            W10mBatteryDxe.c
+
+          [Packages]
+            MdePkg/MdePkg.dec
+
+          [LibraryClasses]
+            BaseLib
+            DebugLib
+            UefiBootServicesTableLib
+            UefiDriverEntryPoint
+
+          [Depex]
+            TRUE
+          EOF_INF
+          cat > ../edit_fw.py <<'EOF_PY'
+          import sys, re
+          diag = sys.argv[1] == 'diag'
+          def rw(path, fn):
+              s = open(path, 'rb').read().decode('utf-8')
+              s2 = fn(s)
+              assert s2 != s, 'no change in ' + path
+              open(path, 'wb').write(s2.encode('utf-8'))
+          def add_after(s, anchor_re, newline_text):
+              m = re.search(anchor_re, s)
+              assert m, 'anchor not found: ' + anchor_re
+              nl = '\r\n' if s[m.end()-2:m.end()] == '\r\n' else '\n'
+              return s[:m.end()] + newline_text.replace('\n', nl) + s[m.end():]
+          drv = ['ArmVirtPkg/Drivers/W10mBatteryDxe/W10mBatteryDxe.inf'] + (['ArmVirtPkg/Drivers/W10mTraceDxe/W10mTraceDxe.inf'] if diag else [])
+          rw('ArmVirtPkg/ArmVirtQemuWinRt.dsc', lambda s: add_after(s, r'  ArmVirtPkg/Drivers/W10mRngDxe/W10mRngDxe\.inf\r?\n', ''.join('  %s\n' % d for d in drv)))
+          rw('ArmVirtPkg/ArmVirtQemuWinRt.fdf', lambda s: add_after(s, r'  INF ArmVirtPkg/Drivers/W10mRngDxe/W10mRngDxe\.inf\r?\n', ''.join('  INF %s\n' % d for d in drv)))
+          if diag:   # the trace driver does not fit next to the Shell: drop the Shell from the flash image
+              rw('ArmVirtPkg/ArmVirtQemuWinRt.fdf', lambda s: re.sub(r'  INF ShellPkg/Application/Shell/Shell\.inf\r?\n', '', s))
+          print('edited for', 'diag' if diag else 'production')
+          EOF_PY
+          if [ "${{ inputs.firmware }}" = "diag" ]; then
+            mkdir -p ArmVirtPkg/Drivers/W10mTraceDxe
+            cp ../w10m/firmware-src/ArmVirtPkg/Drivers/W10mTraceDxe/* ArmVirtPkg/Drivers/W10mTraceDxe/
+          fi
+          python3 ../edit_fw.py "${{ inputs.firmware }}"
+
+      - name: Build the firmware
+        shell: bash
+        run: |
+          set -o pipefail
+          cd edk2
+          export GCC49_ARM_PREFIX=arm-linux-gnueabihf-
+          # old BaseTools / old toolchain flags: do not turn new-compiler warnings into errors
+          sed -i 's/ -Werror//g' BaseTools/Source/C/Makefiles/header.makefile
+          set +e
+          source edksetup.sh BaseTools > ../build.log 2>&1
+          set -e
+          tail -5 ../build.log
+          test -f Conf/tools_def.txt
+          sed -i 's/ -Werror//g' Conf/tools_def.txt
+          build -a ARM -t GCC49 -b RELEASE -p ArmVirtPkg/ArmVirtQemuWinRt.dsc 2>&1 | tee -a ../build.log
+          mkdir -p ../out
+          cp Build/ArmVirtQemuWinRt-ARM/RELEASE_GCC49/FV/QEMU_EFI.fd ../out/QEMU_EFI_BATT.fd
+          ls -l ../out
+
+      - name: Upload firmware
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: |
+            out/
+            build.log
+          if-no-files-found: warn
+
+  boot:
+    needs: firmware
+    if: ${{ always() && (needs.firmware.result == 'success' || needs.firmware.result == 'skipped') }}
+    runs-on: windows-latest
+    timeout-minutes: 355
+    steps:
+      - name: Get Blai234/windows10m (pinned commit)
+        uses: actions/checkout@v4
+        with:
+          repository: Blai234/windows10m
+          ref: 2c09a4cad97fc434394efa82bcf06064e3c7b786
+          path: w10m
+
+      - name: Get the built firmware
+        if: ${{ needs.firmware.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: firmware
+          path: fw
+
+      - name: Disk space
+        shell: pwsh
+        run: Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free
+
+      - name: Download and unpack the FFU
+        shell: pwsh
+        run: |
+          $url = '${{ inputs.ffu_url }}'
+          if (-not $url) { $url = $env:FFU_URL }
+          curl.exe -L --fail --retry 3 -o ffu.bin "$url"
+          New-Item -ItemType Directory -Force ffu | Out-Null
+          $b = [IO.File]::OpenRead((Resolve-Path ffu.bin).Path); $m = New-Object byte[] 2; [void]$b.Read($m, 0, 2); $b.Close()
+          if ($m[0] -eq 0x50 -and $m[1] -eq 0x4B) {
+            Rename-Item ffu.bin ffu.zip
+            tar -xf ffu.zip -C ffu
+            Remove-Item ffu.zip
+          } else {
+            Move-Item ffu.bin ffu\RM1104_download.ffu
+          }
+          Get-ChildItem ffu | Format-Table Name, Length
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify FFU integrity (hash table inside the FFU)
+        shell: pwsh
+        run: |
+          @'
+          import struct, hashlib, sys, glob
+          p = glob.glob('ffu/*.ffu')[0]
+          f = open(p, 'rb'); chunk = 131072
+          cb, sig, ck, alg, cs, hs = struct.unpack('<I12sIIII', f.read(32))
+          assert sig == b'SignedImage ', 'not an FFU'
+          f.seek(cb); f.read(cs); hashes = f.read(hs); n = hs // 32
+          f.seek(((cb + cs + hs + chunk - 1) // chunk) * chunk)
+          bad = []
+          for i in range(n):
+              if hashlib.sha256(f.read(chunk)).digest() != hashes[i*32:(i+1)*32]: bad.append(i)
+          print(f'{n} chunks checked, {len(bad)} damaged')
+          if bad:
+              print('FFU IS CORRUPTED, first damaged chunks:', bad[:10])
+              sys.exit(1)
+          '@ | Set-Content -Encoding UTF8 verify_ffu.py
+          python verify_ffu.py
+
+      - name: Prepare runner folder (headless display)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force run\firmware | Out-Null
+          Copy-Item w10m\qemu-runner\* run\ -Recurse
+          Copy-Item w10m\firmware\*.fd run\firmware\
+          $p = (Resolve-Path run\Lumia950-QEMU.ps1).Path
+          $txt = [IO.File]::ReadAllText($p)
+          $old = '$displayArg = if ($Display -eq ''gtk'') { ''gtk,zoom-to-fit=on'' } else { ''sdl'' }'
+          if (-not $txt.Contains($old)) { throw 'display line not found in the runner script' }
+          $txt = $txt.Replace($old, '$displayArg = ''none''')
+          [IO.File]::WriteAllText($p, $txt, (New-Object Text.UTF8Encoding $true))
+
+      - name: Write screenshot/QMP watcher
+        shell: pwsh
+        run: |
+          @'
+          import socket, json, time, sys, os, hashlib, subprocess
+          from PIL import Image
+          outdir, minutes, interval, pid = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+          PORT = 49552
+          os.makedirs(outdir, exist_ok=True)
+
+          def alive(p):
+              r = subprocess.run(['tasklist', '/FI', f'PID eq {p}', '/NH'], capture_output=True, text=True)
+              return str(p) in r.stdout
+
+          class Q:
+              def __init__(self):
+                  self.s = socket.create_connection(('127.0.0.1', PORT), timeout=10)
+                  self.s.settimeout(120)
+                  self.f = self.s.makefile('rw', encoding='utf-8')
+                  self.f.readline()
+                  self.cmd('qmp_capabilities')
+              def cmd(self, name, args=None):
+                  msg = {'execute': name}
+                  if args: msg['arguments'] = args
+                  self.f.write(json.dumps(msg) + '\n'); self.f.flush()
+                  while True:
+                      line = self.f.readline()
+                      if not line: raise EOFError
+                      d = json.loads(line)
+                      if 'return' in d or 'error' in d: return d
+              def close(self):
+                  try: self.s.close()
+                  except Exception: pass
+
+          t0 = time.time()
+          log = open(os.path.join(outdir, 'status.log'), 'a', buffering=1)
+          q = None
+          # wait for QEMU (the image build comes first and takes several minutes)
+          while q is None and time.time() - t0 < 45 * 60:
+              try: q = Q()
+              except Exception:
+                  if not alive(pid): print('runner script ended before QEMU came up'); sys.exit(0)
+                  time.sleep(10)
+          if q is None: print('QMP never came up'); sys.exit(0)
+          n = 0; last = None; halted = 0
+          deadline = time.time() + minutes * 60
+          while time.time() < deadline:
+              try:
+                  st = q.cmd('query-status')
+                  log.write(f'{time.strftime("%H:%M:%S")} {json.dumps(st)}\n')
+                  halted = halted + 1 if st.get('return', {}).get('status') != 'running' else 0
+                  ppm = os.path.abspath(os.path.join(outdir, 'tmp.ppm')).replace('\\', '/')
+                  r = q.cmd('screendump', {'filename': ppm})
+                  if 'error' in r: log.write(f'screendump error {r}\n')
+                  else:
+                      h = hashlib.md5(open(ppm, 'rb').read()).hexdigest()
+                      if h != last:
+                          last = h; n += 1
+                          im = Image.open(ppm); im = im.resize((im.width // 2, im.height // 2))
+                          im.save(os.path.join(outdir, f'shot_{n:04d}_{int((time.time()-t0)/60):03d}min.png'))
+                      os.remove(ppm)
+                  if halted >= 3:
+                      log.write('guest halted (shutdown/reset requested); stopping the watcher\n'); break
+              except Exception as e:
+                  log.write(f'{time.strftime("%H:%M:%S")} qmp lost: {e!r}\n')
+                  q.close()
+                  if not alive(pid): break
+                  try: q = Q()
+                  except Exception: pass
+              time.sleep(interval)
+          print('watcher finished, screenshots:', n)
+          '@ | Set-Content -Encoding UTF8 watcher.py
+          python -m pip install --quiet pillow pyfatfs "setuptools<82"
+
+      - name: Write EFIESP helper
+        shell: pwsh
+        run: |
+          @'
+          import sys, os, struct, shutil
+          from pyfatfs.PyFatFS import PyFatFS
+          img = sys.argv[1]
+          def esp_region():
+              with open(img, 'rb') as f:
+                  f.seek(512); h = f.read(92)
+                  lba, n, sz = struct.unpack('<QII', h[72:88])
+                  f.seek(lba * 512)
+                  for _ in range(n):
+                      e = f.read(sz)
+                      if e[:16] == b'\0' * 16: continue
+                      name = e[56:128].decode('utf-16le').rstrip('\0')
+                      first, last = struct.unpack('<QQ', e[32:48])
+                      if name == 'EFIESP': return first * 512, (last - first + 1) * 512
+              raise SystemExit('EFIESP not found')
+          off, size = esp_region()
+          tmp = 'esp_tmp.img'
+          with open(img, 'rb') as f, open(tmp, 'wb') as o:
+              f.seek(off); o.write(f.read(size))
+          if sys.argv[2] == 'patch':
+              fs = PyFatFS(tmp, preserve_case=True)
+              d = '/WINDOWS/SYSTEM32/BOOT'
+              fs.writetext(d + '/UEFIChargingLogToDisplay.txt', '1')   # makes mobilestartup print its charge/boot log on screen
+              fs.close()
+              with open(img, 'r+b') as f, open(tmp, 'rb') as o:
+                  f.seek(off); f.write(o.read())
+              print('EFIESP patched: UEFIChargingLogToDisplay.txt added')
+          else:
+              out = sys.argv[3]; os.makedirs(out, exist_ok=True)
+              shutil.copy(tmp, os.path.join(out, 'efiesp.img'))
+              fs = PyFatFS(tmp, preserve_case=True)
+              for root in ('/', '/WINDOWS/SYSTEM32', '/WINDOWS/SYSTEM32/BOOT', '/EFI/Microsoft/Boot'):
+                  try:
+                      for name in fs.listdir(root):
+                          path = root.rstrip('/') + '/' + name
+                          if name.lower().endswith(('.txt', '.log', '.bin', '.dat')) and fs.isfile(path) and fs.getsize(path) < 2_000_000:
+                              with open(os.path.join(out, root.strip('/').replace('/', '_') + '_' + name), 'wb') as o:
+                                  o.write(fs.readbytes(path))
+                  except Exception as e: print('skip', root, e)
+              fs.close(); print('EFIESP dumped to', out)
+          os.remove(tmp)
+          '@ | Set-Content -Encoding UTF8 esp_tool.py
+
+      - name: Build the disk image (FFU -> raw SD image + offline fixes, no launch)
+        shell: pwsh
+        run: |
+          $ffu = (Get-ChildItem ffu\*.ffu | Select-Object -First 1).FullName
+          $run = (Resolve-Path run).Path
+          # Windows PowerShell 5.1 must not inherit pwsh 7's PSModulePath (else Get-FileHash etc. go missing)
+          $savedModulePath = $env:PSModulePath
+          Remove-Item Env:PSModulePath
+          $proc = Start-Process "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -Wait -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput "$run\build-out.log" -RedirectStandardError "$run\build-err.log" `
+            -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"$run\Lumia950-QEMU.ps1",'-Ffu',"`"$ffu`"",'-Display','sdl','-NoLaunch'
+          $env:PSModulePath = $savedModulePath
+          Get-Content "$run\build-out.log" -Tail 25
+          if ($proc.ExitCode -ne 0) { Get-Content "$run\build-err.log" -ErrorAction SilentlyContinue; throw "image build failed ($($proc.ExitCode))" }
+          python esp_tool.py "$run\work\RM1104-sdcard.img" patch
+
+      - name: Boot Windows 10 Mobile and watch it
+        shell: pwsh
+        run: |
+          $run = (Resolve-Path run).Path
+          $work = "$run\work"
+          $qemu = "$work\tools\qemu-6.2.0-winrt-v3\qemu-system-arm.exe"
+          $fwName = if ('${{ inputs.firmware }}' -eq 'production') { 'QEMU_EFI_W10M_1440x2560.fd' } else { 'QEMU_EFI_W10M_1440x2560_DIAG.fd' }
+          $fw = "$run\firmware\$fwName"
+          $built = Join-Path (Get-Location) 'fw\out\QEMU_EFI_BATT.fd'
+          if (Test-Path $built) { $fw = $built; $fwName = 'built from source (fake battery driver)' }
+          $rtc = (Get-Content "$work\RM1104-sdcard.json" -Raw | ConvertFrom-Json).Rtc
+          "firmware=$fwName rtc=$rtc"
+          $qargs = @('-M','virt,highmem=off','-cpu','cortex-a15','-smp','1','-m','2048',
+            '-accel','tcg,thread=multi','-bios',$fw,'-device','VGA','-device','usb-kbd,id=kbd','-device','usb-tablet,id=mice','-nic','none',
+            '-drive',"id=phone,if=sd,format=raw,cache=writeback,file=$work\RM1104-sdcard.img",
+            '-rtc',"base=$rtc,clock=vm",'-serial',"file:$work\serial-boot.log",'-display','none',
+            '-qmp','tcp:127.0.0.1:49552,server=on,wait=off',
+            '-no-reboot','-no-shutdown','-d','unimp,guest_errors','-D',"$work\qemu-debug.log")
+          $proc = Start-Process $qemu -ArgumentList $qargs -PassThru -WindowStyle Hidden -RedirectStandardError "$work\qemu-stderr.log"
+          python watcher.py screens ${{ inputs.minutes }} ${{ inputs.shot_interval }} $proc.Id
+          Get-Process qemu-system-arm -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep 3
+          "--- serial tail ---"
+          Get-Content "$work\serial-boot.log" -Tail 80 -ErrorAction SilentlyContinue
+
+      - name: Dump EFIESP after the run
+        if: always()
+        shell: pwsh
+        run: |
+          $run = (Resolve-Path run).Path
+          if (Test-Path "$run\work\RM1104-sdcard.img") { python esp_tool.py "$run\work\RM1104-sdcard.img" dump efiesp-after }
+
+      - name: Upload logs and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-results
+          path: |
+            screens/
+            efiesp-after/
+            fw/
+            run/work/*.log
+            run/work/*.txt
+            run/build-out.log
+            run/build-err.log
+          if-no-files-found: warn
