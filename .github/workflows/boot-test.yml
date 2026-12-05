@@ -1,0 +1,153 @@
+name: Lumia 950 boot test (Windows 10 Mobile in QEMU)
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "How many minutes to let the VM run (max ~330)"
+        default: "120"
+      shot_interval:
+        description: "Seconds between screenshots"
+        default: "60"
+
+env:
+  FFU_URL: https://github.com/xaxaapple/Fffuuu/releases/download/G/partsRM1104_1078.0017.10586.13053.15482.02FAFD_retail_prod_signed.zip.001
+
+jobs:
+  boot:
+    runs-on: windows-latest
+    timeout-minutes: 355
+    steps:
+      - name: Get Blai234/windows10m (pinned commit)
+        uses: actions/checkout@v4
+        with:
+          repository: Blai234/windows10m
+          ref: 2c09a4cad97fc434394efa82bcf06064e3c7b786
+          path: w10m
+
+      - name: Disk space
+        shell: pwsh
+        run: Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free
+
+      - name: Download and unpack the FFU
+        shell: pwsh
+        run: |
+          curl.exe -L --fail --retry 3 -o ffu.zip "$env:FFU_URL"
+          New-Item -ItemType Directory -Force ffu | Out-Null
+          tar -xf ffu.zip -C ffu
+          Remove-Item ffu.zip
+          Get-ChildItem ffu | Format-Table Name, Length
+
+      - name: Prepare runner folder (headless display)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force run\firmware | Out-Null
+          Copy-Item w10m\qemu-runner\* run\ -Recurse
+          Copy-Item w10m\firmware\*.fd run\firmware\
+          $p = (Resolve-Path run\Lumia950-QEMU.ps1).Path
+          $txt = [IO.File]::ReadAllText($p)
+          $old = '$displayArg = if ($Display -eq ''gtk'') { ''gtk,zoom-to-fit=on'' } else { ''sdl'' }'
+          if (-not $txt.Contains($old)) { throw 'display line not found in the runner script' }
+          $txt = $txt.Replace($old, '$displayArg = ''none''')
+          [IO.File]::WriteAllText($p, $txt, (New-Object Text.UTF8Encoding $true))
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Write screenshot/QMP watcher
+        shell: pwsh
+        run: |
+          @'
+          import socket, json, time, sys, os, hashlib, subprocess
+          from PIL import Image
+          outdir, minutes, interval, pid = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+          PORT = 49552
+          os.makedirs(outdir, exist_ok=True)
+
+          def alive(p):
+              r = subprocess.run(['tasklist', '/FI', f'PID eq {p}', '/NH'], capture_output=True, text=True)
+              return str(p) in r.stdout
+
+          class Q:
+              def __init__(self):
+                  self.s = socket.create_connection(('127.0.0.1', PORT), timeout=10)
+                  self.s.settimeout(120)
+                  self.f = self.s.makefile('rw', encoding='utf-8')
+                  self.f.readline()
+                  self.cmd('qmp_capabilities')
+              def cmd(self, name, args=None):
+                  msg = {'execute': name}
+                  if args: msg['arguments'] = args
+                  self.f.write(json.dumps(msg) + '\n'); self.f.flush()
+                  while True:
+                      line = self.f.readline()
+                      if not line: raise EOFError
+                      d = json.loads(line)
+                      if 'return' in d or 'error' in d: return d
+              def close(self):
+                  try: self.s.close()
+                  except Exception: pass
+
+          t0 = time.time()
+          log = open(os.path.join(outdir, 'status.log'), 'a', buffering=1)
+          q = None
+          # wait for QEMU (the image build comes first and takes several minutes)
+          while q is None and time.time() - t0 < 45 * 60:
+              try: q = Q()
+              except Exception:
+                  if not alive(pid): print('runner script ended before QEMU came up'); sys.exit(0)
+                  time.sleep(10)
+          if q is None: print('QMP never came up'); sys.exit(0)
+          n = 0; last = None
+          deadline = time.time() + minutes * 60
+          while time.time() < deadline:
+              try:
+                  st = q.cmd('query-status')
+                  log.write(f'{time.strftime("%H:%M:%S")} {json.dumps(st)}\n')
+                  ppm = os.path.abspath(os.path.join(outdir, 'tmp.ppm')).replace('\\', '/')
+                  r = q.cmd('screendump', {'filename': ppm})
+                  if 'error' in r: log.write(f'screendump error {r}\n')
+                  else:
+                      h = hashlib.md5(open(ppm, 'rb').read()).hexdigest()
+                      if h != last:
+                          last = h; n += 1
+                          im = Image.open(ppm); im = im.resize((im.width // 2, im.height // 2))
+                          im.save(os.path.join(outdir, f'shot_{n:04d}_{int((time.time()-t0)/60):03d}min.png'))
+                      os.remove(ppm)
+              except Exception as e:
+                  log.write(f'{time.strftime("%H:%M:%S")} qmp lost: {e!r}\n')
+                  q.close()
+                  if not alive(pid): break
+                  try: q = Q()
+                  except Exception: pass
+              time.sleep(interval)
+          print('watcher finished, screenshots:', n)
+          '@ | Set-Content -Encoding UTF8 watcher.py
+          python -m pip install --quiet pillow
+
+      - name: Boot Windows 10 Mobile and watch it
+        shell: pwsh
+        run: |
+          $ffu = (Get-ChildItem ffu\*.ffu | Select-Object -First 1).FullName
+          $run = (Resolve-Path run).Path
+          $proc = Start-Process powershell.exe -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput "$run\runner-out.log" -RedirectStandardError "$run\runner-err.log" `
+            -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"$run\Lumia950-QEMU.ps1",'-Ffu',"`"$ffu`"",'-Display','sdl'
+          python watcher.py screens ${{ inputs.minutes }} ${{ inputs.shot_interval }} $proc.Id
+          Get-Process qemu-system-arm -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep 5
+          Get-Content "$run\runner-out.log" -Tail 60 -ErrorAction SilentlyContinue
+
+      - name: Upload logs and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-results
+          path: |
+            screens/
+            run/work/*.log
+            run/work/*.txt
+            run/runner-out.log
+            run/runner-err.log
+          if-no-files-found: warn
