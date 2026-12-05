@@ -9,6 +9,9 @@ on:
       shot_interval:
         description: "Seconds between screenshots"
         default: "60"
+      ffu_url:
+        description: "Direct URL of a .zip or .ffu (empty = the default FFU_URL below)"
+        default: ""
 
 env:
   FFU_URL: https://github.com/xaxaapple/Fffuuu/releases/download/G/partsRM1104_1078.0017.10586.13053.15482.02FAFD_retail_prod_signed.zip.001
@@ -32,11 +35,44 @@ jobs:
       - name: Download and unpack the FFU
         shell: pwsh
         run: |
-          curl.exe -L --fail --retry 3 -o ffu.zip "$env:FFU_URL"
+          $url = '${{ inputs.ffu_url }}'
+          if (-not $url) { $url = $env:FFU_URL }
+          curl.exe -L --fail --retry 3 -o ffu.bin "$url"
           New-Item -ItemType Directory -Force ffu | Out-Null
-          tar -xf ffu.zip -C ffu
-          Remove-Item ffu.zip
+          $b = [IO.File]::OpenRead((Resolve-Path ffu.bin).Path); $m = New-Object byte[] 2; [void]$b.Read($m, 0, 2); $b.Close()
+          if ($m[0] -eq 0x50 -and $m[1] -eq 0x4B) {
+            Rename-Item ffu.bin ffu.zip
+            tar -xf ffu.zip -C ffu
+            Remove-Item ffu.zip
+          } else {
+            Move-Item ffu.bin ffu\RM1104_download.ffu
+          }
           Get-ChildItem ffu | Format-Table Name, Length
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify FFU integrity (hash table inside the FFU)
+        shell: pwsh
+        run: |
+          @'
+          import struct, hashlib, sys, glob
+          p = glob.glob('ffu/*.ffu')[0]
+          f = open(p, 'rb'); chunk = 131072
+          cb, sig, ck, alg, cs, hs = struct.unpack('<I12sIIII', f.read(32))
+          assert sig == b'SignedImage ', 'not an FFU'
+          f.seek(cb); f.read(cs); hashes = f.read(hs); n = hs // 32
+          f.seek(((cb + cs + hs + chunk - 1) // chunk) * chunk)
+          bad = []
+          for i in range(n):
+              if hashlib.sha256(f.read(chunk)).digest() != hashes[i*32:(i+1)*32]: bad.append(i)
+          print(f'{n} chunks checked, {len(bad)} damaged')
+          if bad:
+              print('FFU IS CORRUPTED, first damaged chunks:', bad[:10])
+              sys.exit(1)
+          '@ | Set-Content -Encoding UTF8 verify_ffu.py
+          python verify_ffu.py
 
       - name: Prepare runner folder (headless display)
         shell: pwsh
@@ -50,10 +86,6 @@ jobs:
           if (-not $txt.Contains($old)) { throw 'display line not found in the runner script' }
           $txt = $txt.Replace($old, '$displayArg = ''none''')
           [IO.File]::WriteAllText($p, $txt, (New-Object Text.UTF8Encoding $true))
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
 
       - name: Write screenshot/QMP watcher
         shell: pwsh
