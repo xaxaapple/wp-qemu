@@ -261,9 +261,340 @@ jobs:
               rw('ArmVirtPkg/ArmVirtQemuWinRt.fdf', lambda s: re.sub(r'  INF ShellPkg/Application/Shell/Shell\.inf\r?\n', '', s))
           print('edited for', 'diag' if diag else 'production')
           EOF_PY
+          cat > ../W10mTraceDxe.ext.c <<'EOF_TRACE'
+          /** @file
+            Diagnostic trace for the Windows 10 Mobile boot path under QEMU.
+
+            Wraps gBS->LoadImage / gBS->StartImage / gBS->ExitBootServices and
+            gRT->ResetSystem and logs each call (and its result) to the PL011 UART, so
+            the serial log shows exactly how far the boot manager and winload.efi get and
+            with what status. On a reset request it also holds the screen for a while so
+            it can be photographed and the serial drained.
+
+            This is a DIAGNOSTIC build only.
+
+            SPDX-License-Identifier: BSD-2-Clause-Patent
+          **/
+
+          #include <Uefi.h>
+          #include <Library/BaseLib.h>
+          #include <Library/BaseMemoryLib.h>
+          #include <Library/MemoryAllocationLib.h>
+          #include <Library/PrintLib.h>
+          #include <Library/SerialPortLib.h>
+          #include <Library/DevicePathLib.h>
+          #include <Library/UefiBootServicesTableLib.h>
+          #include <Library/UefiRuntimeServicesTableLib.h>
+
+          STATIC EFI_IMAGE_LOAD          mLoadImage;
+          STATIC EFI_IMAGE_START         mStartImage;
+          STATIC EFI_EXIT_BOOT_SERVICES  mExitBootServices;
+          STATIC EFI_RESET_SYSTEM        mResetSystem;
+          STATIC EFI_LOCATE_PROTOCOL       mLocateProtocol;
+          STATIC EFI_HANDLE_PROTOCOL       mHandleProtocol;
+          STATIC EFI_OPEN_PROTOCOL         mOpenProtocol;
+          STATIC EFI_LOCATE_HANDLE_BUFFER  mLocateHandleBuffer;
+          STATIC EFI_GET_VARIABLE          mGetVariable;
+          STATIC EFI_SET_VARIABLE          mSetVariable;
+          STATIC UINTN                   mDepth;
+
+          STATIC
+          VOID
+          Emit (
+            IN CONST CHAR8  *Str
+            )
+          {
+            SerialPortWrite ((UINT8 *)"TRACE: ", 7);
+            SerialPortWrite ((UINT8 *)Str, AsciiStrLen (Str));
+            SerialPortWrite ((UINT8 *)"\r\n", 2);
+          }
+
+          STATIC
+          VOID
+          EFIAPI
+          Trace (
+            IN CONST CHAR8  *Format,
+            ...
+            )
+          {
+            CHAR8    Buf[320];
+            VA_LIST  Args;
+
+            VA_START (Args, Format);
+            AsciiVSPrint (Buf, sizeof (Buf), Format, Args);
+            VA_END (Args);
+            Emit (Buf);
+          }
+
+          STATIC
+          VOID
+          EmitUnicode (
+            IN CONST CHAR8    *Tag,
+            IN CONST CHAR16   *Str
+            )
+          {
+            CHAR8  *Ascii;
+            UINTN  Len;
+
+            if (Str == NULL) {
+              return;
+            }
+            Len   = StrLen (Str);
+            Ascii = AllocatePool (Len + 1);
+            if (Ascii == NULL) {
+              return;
+            }
+            UnicodeStrToAsciiStr (Str, Ascii);
+            SerialPortWrite ((UINT8 *)"TRACE: ", 7);
+            SerialPortWrite ((UINT8 *)Tag, AsciiStrLen (Tag));
+            SerialPortWrite ((UINT8 *)Ascii, AsciiStrLen (Ascii));
+            SerialPortWrite ((UINT8 *)"\r\n", 2);
+            FreePool (Ascii);
+          }
+
+          STATIC
+          EFI_STATUS
+          EFIAPI
+          HookLoadImage (
+            IN  BOOLEAN                   BootPolicy,
+            IN  EFI_HANDLE                ParentImageHandle,
+            IN  EFI_DEVICE_PATH_PROTOCOL  *DevicePath,
+            IN  VOID                      *SourceBuffer OPTIONAL,
+            IN  UINTN                     SourceSize,
+            OUT EFI_HANDLE                *ImageHandle
+            )
+          {
+            EFI_STATUS  Status;
+            CHAR16      *Text;
+
+            Status = mLoadImage (BootPolicy, ParentImageHandle, DevicePath, SourceBuffer, SourceSize, ImageHandle);
+            Text   = (DevicePath != NULL) ? ConvertDevicePathToText (DevicePath, FALSE, FALSE) : NULL;
+            Trace ("LoadImage -> %r", Status);
+            if (Text != NULL) {
+              EmitUnicode ("  image: ", Text);
+              FreePool (Text);
+            }
+            return Status;
+          }
+
+          STATIC
+          EFI_STATUS
+          EFIAPI
+          HookStartImage (
+            IN  EFI_HANDLE  ImageHandle,
+            OUT UINTN       *ExitDataSize,
+            OUT CHAR16      **ExitData OPTIONAL
+            )
+          {
+            EFI_STATUS  Status;
+
+            mDepth++;
+            Trace ("StartImage[%d] enter", mDepth);
+            Status = mStartImage (ImageHandle, ExitDataSize, ExitData);
+            Trace ("StartImage[%d] -> %r", mDepth, Status);
+            if ((ExitData != NULL) && (*ExitData != NULL)) {
+              EmitUnicode ("  exitdata: ", *ExitData);
+            }
+            mDepth--;
+            return Status;
+          }
+
+          STATIC
+          EFI_STATUS
+          EFIAPI
+          HookExitBootServices (
+            IN EFI_HANDLE  ImageHandle,
+            IN UINTN       MapKey
+            )
+          {
+            Trace ("ExitBootServices (OS is taking over)");
+            return mExitBootServices (ImageHandle, MapKey);
+          }
+
+          STATIC
+          VOID
+          EFIAPI
+          HookResetSystem (
+            IN EFI_RESET_TYPE  ResetType,
+            IN EFI_STATUS      ResetStatus,
+            IN UINTN           DataSize,
+            IN VOID            *ResetData OPTIONAL
+            )
+          {
+            Trace ("ResetSystem type=%d status=%r dataSize=%d", ResetType, ResetStatus, DataSize);
+            if ((ResetData != NULL) && (DataSize >= sizeof (CHAR16))) {
+              EmitUnicode ("  resetdata: ", (CHAR16 *)ResetData);
+            }
+            Emit ("holding ~25s before the reset actually happens...");
+            gBS->Stall (25 * 1000 * 1000);
+            mResetSystem (ResetType, ResetStatus, DataSize, ResetData);
+          }
+
+          //
+          // Protocol / variable lookups made while the boot manager (StartImage depth > 0)
+          // is running. A lookup that fails right before the final ResetSystem is the
+          // prime suspect for why the boot flow gives up.
+          //
+          STATIC
+          EFI_STATUS
+          EFIAPI
+          HookLocateProtocol (
+            IN  EFI_GUID  *Protocol,
+            IN  VOID      *Registration OPTIONAL,
+            OUT VOID      **Interface
+            )
+          {
+            EFI_STATUS  Status;
+
+            Status = mLocateProtocol (Protocol, Registration, Interface);
+            if ((mDepth > 0) && (Protocol != NULL)) {
+              Trace ("LocateProtocol %g -> %r", Protocol, Status);
+            }
+            return Status;
+          }
+
+          STATIC
+          EFI_STATUS
+          EFIAPI
+          HookHandleProtocol (
+            IN  EFI_HANDLE  Handle,
+            IN  EFI_GUID    *Protocol,
+            OUT VOID        **Interface
+            )
+          {
+            EFI_STATUS  Status;
+
+            Status = mHandleProtocol (Handle, Protocol, Interface);
+            if ((mDepth > 0) && (Protocol != NULL) && EFI_ERROR (Status)) {
+              Trace ("HandleProtocol %g -> %r", Protocol, Status);
+            }
+            return Status;
+          }
+
+          STATIC
+          EFI_STATUS
+          EFIAPI
+          HookOpenProtocol (
+            IN  EFI_HANDLE  Handle,
+            IN  EFI_GUID    *Protocol,
+            OUT VOID        **Interface OPTIONAL,
+            IN  EFI_HANDLE  AgentHandle,
+            IN  EFI_HANDLE  ControllerHandle,
+            IN  UINT32      Attributes
+            )
+          {
+            EFI_STATUS  Status;
+
+            Status = mOpenProtocol (Handle, Protocol, Interface, AgentHandle, ControllerHandle, Attributes);
+            if ((mDepth > 0) && (Protocol != NULL) && EFI_ERROR (Status)) {
+              Trace ("OpenProtocol %g -> %r", Protocol, Status);
+            }
+            return Status;
+          }
+
+          STATIC
+          EFI_STATUS
+          EFIAPI
+          HookLocateHandleBuffer (
+            IN     EFI_LOCATE_SEARCH_TYPE  SearchType,
+            IN     EFI_GUID                *Protocol OPTIONAL,
+            IN     VOID                    *SearchKey OPTIONAL,
+            IN OUT UINTN                   *NoHandles,
+            OUT    EFI_HANDLE              **Buffer
+            )
+          {
+            EFI_STATUS  Status;
+
+            Status = mLocateHandleBuffer (SearchType, Protocol, SearchKey, NoHandles, Buffer);
+            if ((mDepth > 0) && (Protocol != NULL)) {
+              Trace ("LocateHandleBuffer %g -> %r (%d handles)", Protocol, Status, EFI_ERROR (Status) ? 0 : *NoHandles);
+            }
+            return Status;
+          }
+
+          STATIC
+          EFI_STATUS
+          EFIAPI
+          HookGetVariable (
+            IN     CHAR16    *VariableName,
+            IN     EFI_GUID  *VendorGuid,
+            OUT    UINT32    *Attributes OPTIONAL,
+            IN OUT UINTN     *DataSize,
+            OUT    VOID      *Data OPTIONAL
+            )
+          {
+            EFI_STATUS  Status;
+
+            Status = mGetVariable (VariableName, VendorGuid, Attributes, DataSize, Data);
+            if ((mDepth > 0) && (VariableName != NULL) && (VendorGuid != NULL)) {
+              Trace ("GetVariable %S %g -> %r", VariableName, VendorGuid, Status);
+            }
+            return Status;
+          }
+
+          STATIC
+          EFI_STATUS
+          EFIAPI
+          HookSetVariable (
+            IN CHAR16    *VariableName,
+            IN EFI_GUID  *VendorGuid,
+            IN UINT32    Attributes,
+            IN UINTN     DataSize,
+            IN VOID      *Data
+            )
+          {
+            EFI_STATUS  Status;
+
+            Status = mSetVariable (VariableName, VendorGuid, Attributes, DataSize, Data);
+            if ((mDepth > 0) && (VariableName != NULL) && (VendorGuid != NULL)) {
+              Trace ("SetVariable %S %g size=%d -> %r", VariableName, VendorGuid, DataSize, Status);
+            }
+            return Status;
+          }
+
+          EFI_STATUS
+          EFIAPI
+          W10mTraceEntry (
+            IN EFI_HANDLE        ImageHandle,
+            IN EFI_SYSTEM_TABLE  *SystemTable
+            )
+          {
+            mLoadImage        = gBS->LoadImage;
+            mStartImage       = gBS->StartImage;
+            mExitBootServices = gBS->ExitBootServices;
+            mResetSystem      = gRT->ResetSystem;
+            mLocateProtocol     = gBS->LocateProtocol;
+            mHandleProtocol     = gBS->HandleProtocol;
+            mOpenProtocol       = gBS->OpenProtocol;
+            mLocateHandleBuffer = gBS->LocateHandleBuffer;
+            mGetVariable        = gRT->GetVariable;
+            mSetVariable        = gRT->SetVariable;
+
+            gBS->LoadImage        = HookLoadImage;
+            gBS->StartImage       = HookStartImage;
+            gBS->ExitBootServices = HookExitBootServices;
+            gRT->ResetSystem      = HookResetSystem;
+            gBS->LocateProtocol     = HookLocateProtocol;
+            gBS->HandleProtocol     = HookHandleProtocol;
+            gBS->OpenProtocol       = HookOpenProtocol;
+            gBS->LocateHandleBuffer = HookLocateHandleBuffer;
+            gRT->GetVariable        = HookGetVariable;
+            gRT->SetVariable        = HookSetVariable;
+
+            gBS->Hdr.CRC32 = 0;
+            gBS->CalculateCrc32 (gBS, gBS->Hdr.HeaderSize, &gBS->Hdr.CRC32);
+            gRT->Hdr.CRC32 = 0;
+            gBS->CalculateCrc32 (gRT, gRT->Hdr.HeaderSize, &gRT->Hdr.CRC32);
+
+            Emit ("W10mTraceDxe installed (LoadImage/StartImage/ExitBootServices/ResetSystem + protocol/variable lookups)");
+            return EFI_SUCCESS;
+          }
+          EOF_TRACE
           if [ "${{ inputs.firmware }}" = "diag" ]; then
             mkdir -p ArmVirtPkg/Drivers/W10mTraceDxe
             cp ../w10m/firmware-src/ArmVirtPkg/Drivers/W10mTraceDxe/* ArmVirtPkg/Drivers/W10mTraceDxe/
+            # extended trace driver: also logs protocol lookups and variable access of the boot manager
+            cp ../W10mTraceDxe.ext.c ArmVirtPkg/Drivers/W10mTraceDxe/W10mTraceDxe.c
           fi
           python3 ../edit_fw.py "${{ inputs.firmware }}"
 
