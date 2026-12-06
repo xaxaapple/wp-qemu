@@ -17,12 +17,292 @@ on:
       ffu_url:
         description: "Direct URL of a .zip or .ffu (empty = the default FFU_URL below)"
         default: ""
+      rebuild_firmware:
+        description: "Build the UEFI firmware from source with the fake-battery driver (false = use the prebuilt one from the repo)"
+        type: boolean
+        default: true
 
 env:
   FFU_URL: https://github.com/xaxaapple/Fffuuu/releases/download/G/partsRM1104_1078.0017.10586.13053.15482.02FAFD_retail_prod_signed.zip.001
 
 jobs:
+  firmware:
+    if: ${{ inputs.rebuild_firmware }}
+    runs-on: ubuntu-latest
+    container: ubuntu:20.04
+    timeout-minutes: 90
+    steps:
+      - name: Install build tools
+        shell: bash
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq git ca-certificates build-essential uuid-dev nasm acpica-tools python2 python-is-python2 python3 gcc-arm-linux-gnueabihf
+
+      - name: Get edk2-winrt and the Blai234 patch (pinned commits)
+        shell: bash
+        run: |
+          git clone -q --filter=blob:none -b winrt https://github.com/driver1998/edk2-winrt edk2
+          git -C edk2 checkout -q 9ef33b4
+          git clone -q https://github.com/Blai234/windows10m w10m
+          git -C w10m checkout -q 2c09a4cad97fc434394efa82bcf06064e3c7b786
+          cd edk2
+          git apply --ignore-whitespace ../w10m/firmware/edk2-winrt-1440x2560.patch
+
+      - name: Add the fake EFI_BATTERY_CHARGING_PROTOCOL driver (and the trace driver for diag)
+        shell: bash
+        run: |
+          cd edk2
+          mkdir -p ArmVirtPkg/Drivers/W10mBatteryDxe
+          cat > ArmVirtPkg/Drivers/W10mBatteryDxe/W10mBatteryDxe.c <<'EOF_C'
+          /** @file
+            A fake EFI_BATTERY_CHARGING_PROTOCOL for running Windows 10 Mobile under QEMU.
+
+            Windows 10 Mobile's mobilestartup.efi runs its UEFI battery charging stage
+            before it starts winload. It looks up the EFI_BATTERY_CHARGING_PROTOCOL
+            (documented by Microsoft in the Windows 10 Mobile bring-up guide); when the
+            protocol is missing it logs "Failed to locate charging protocol", fails its
+            charging initialisation and shuts the machine down. QEMU has no battery and
+            no SoC charger, so this driver publishes the protocol and reports a fully
+            charged battery on a connected power source, which lets the boot flow go on.
+
+            SPDX-License-Identifier: BSD-2-Clause-Patent
+          **/
+
+          #include <Uefi.h>
+          #include <Library/BaseLib.h>
+          #include <Library/DebugLib.h>
+          #include <Library/UefiBootServicesTableLib.h>
+
+          // {840CB643-8198-428a-A8B3-A072CE57CDB9}
+          #define EFI_BATTERY_CHARGING_PROTOCOL_GUID \
+            { 0x840cb643, 0x8198, 0x428a, { 0xa8, 0xb3, 0xa0, 0x72, 0xce, 0x57, 0xcd, 0xb9 } }
+
+          #define EFI_BATTERY_CHARGING_PROTOCOL_REVISION  0x00010002
+
+          typedef struct _EFI_BATTERY_CHARGING_PROTOCOL EFI_BATTERY_CHARGING_PROTOCOL;
+
+          typedef
+          EFI_STATUS
+          (EFIAPI *EFI_BATTERY_CHARGING_GET_BATTERY_STATUS) (
+            IN  EFI_BATTERY_CHARGING_PROTOCOL  *This,
+            OUT UINT32                         *StateOfCharge,
+            OUT UINT32                         *RatedCapacity,
+            OUT INT32                          *ChargeCurrent
+            );
+
+          typedef
+          EFI_STATUS
+          (EFIAPI *EFI_BATTERY_CHARGING_CHARGE_BATTERY) (
+            IN EFI_BATTERY_CHARGING_PROTOCOL  *This,
+            IN UINT32                         MaximumCurrent,
+            IN UINT32                         TargetStateOfCharge,
+            IN VOID                           *CompletionToken
+            );
+
+          typedef
+          EFI_STATUS
+          (EFIAPI *EFI_BATTERY_CHARGING_GET_BATTERY_INFORMATION) (
+            IN  EFI_BATTERY_CHARGING_PROTOCOL  *This,
+            OUT UINT32                         *StateOfCharge,
+            OUT INT32                          *CurrentIntoBattery,
+            OUT UINT32                         *BatteryTerminalVoltage,
+            OUT INT32                          *BatteryTemperature,
+            OUT UINT32                         *USBCableVoltage,
+            OUT UINT32                         *USBCableCurrent
+            );
+
+          //
+          // Member order follows Microsoft's documented layout.
+          //
+          struct _EFI_BATTERY_CHARGING_PROTOCOL {
+            EFI_BATTERY_CHARGING_GET_BATTERY_STATUS        GetBatteryStatus;
+            EFI_BATTERY_CHARGING_CHARGE_BATTERY            ChargeBattery;
+            UINT32                                         Revision;
+            EFI_BATTERY_CHARGING_GET_BATTERY_INFORMATION   GetBatteryInformation;
+          };
+
+          STATIC EFI_GUID  mBatteryChargingGuid = EFI_BATTERY_CHARGING_PROTOCOL_GUID;
+
+          EFI_STATUS
+          EFIAPI
+          BattGetBatteryStatus (
+            IN  EFI_BATTERY_CHARGING_PROTOCOL  *This,
+            OUT UINT32                         *StateOfCharge,
+            OUT UINT32                         *RatedCapacity,
+            OUT INT32                          *ChargeCurrent
+            )
+          {
+            if ((StateOfCharge == NULL) || (RatedCapacity == NULL) || (ChargeCurrent == NULL)) {
+              return EFI_INVALID_PARAMETER;
+            }
+            *StateOfCharge = 100;      // percent
+            *RatedCapacity = 3000;     // mAh
+            *ChargeCurrent = 0;        // neither charging nor discharging
+            return EFI_SUCCESS;
+          }
+
+          EFI_STATUS
+          EFIAPI
+          BattGetBatteryInformation (
+            IN  EFI_BATTERY_CHARGING_PROTOCOL  *This,
+            OUT UINT32                         *StateOfCharge,
+            OUT INT32                          *CurrentIntoBattery,
+            OUT UINT32                         *BatteryTerminalVoltage,
+            OUT INT32                          *BatteryTemperature,
+            OUT UINT32                         *USBCableVoltage,
+            OUT UINT32                         *USBCableCurrent
+            )
+          {
+            if ((StateOfCharge == NULL) || (CurrentIntoBattery == NULL) ||
+                (BatteryTerminalVoltage == NULL) || (BatteryTemperature == NULL) ||
+                (USBCableVoltage == NULL) || (USBCableCurrent == NULL)) {
+              return EFI_INVALID_PARAMETER;
+            }
+            *StateOfCharge          = 100;     // percent
+            *CurrentIntoBattery     = 0;       // mA
+            *BatteryTerminalVoltage = 4200;    // mV
+            *BatteryTemperature     = 2981;    // tenths of a Kelvin (about 25 C)
+            *USBCableVoltage        = 5000;    // mV, a charger is "connected"
+            *USBCableCurrent        = 500;     // mA
+            return EFI_SUCCESS;
+          }
+
+          EFI_STATUS
+          EFIAPI
+          BattChargeBattery (
+            IN EFI_BATTERY_CHARGING_PROTOCOL  *This,
+            IN UINT32                         MaximumCurrent,
+            IN UINT32                         TargetStateOfCharge,
+            IN VOID                           *CompletionToken
+            )
+          {
+            //
+            // The battery is already full; nothing to do. mobilestartup should not get
+            // here when the state of charge is 100%.
+            //
+            return EFI_SUCCESS;
+          }
+
+          STATIC EFI_BATTERY_CHARGING_PROTOCOL  mBattery = {
+            BattGetBatteryStatus,
+            BattChargeBattery,
+            EFI_BATTERY_CHARGING_PROTOCOL_REVISION,
+            BattGetBatteryInformation
+          };
+
+          EFI_STATUS
+          EFIAPI
+          W10mBatteryEntry (
+            IN EFI_HANDLE        ImageHandle,
+            IN EFI_SYSTEM_TABLE  *SystemTable
+            )
+          {
+            EFI_HANDLE  Handle;
+
+            Handle = NULL;
+            return gBS->InstallProtocolInterface (
+                          &Handle,
+                          &mBatteryChargingGuid,
+                          EFI_NATIVE_INTERFACE,
+                          &mBattery
+                          );
+          }
+          EOF_C
+          cat > ArmVirtPkg/Drivers/W10mBatteryDxe/W10mBatteryDxe.inf <<'EOF_INF'
+          ## @file
+          #  A fake EFI_BATTERY_CHARGING_PROTOCOL (fully charged battery, charger
+          #  connected) so Windows 10 Mobile mobilestartup.efi does not shut the machine
+          #  down in its charging stage under QEMU.
+          #
+          #  SPDX-License-Identifier: BSD-2-Clause-Patent
+          ##
+
+          [Defines]
+            INF_VERSION                    = 0x00010005
+            BASE_NAME                      = W10mBatteryDxe
+            FILE_GUID                      = 3C5A9E0B-6D2F-4B8A-9A41-7E2D5C8B1F36
+            MODULE_TYPE                    = DXE_DRIVER
+            VERSION_STRING                 = 1.0
+            ENTRY_POINT                    = W10mBatteryEntry
+
+          [Sources]
+            W10mBatteryDxe.c
+
+          [Packages]
+            MdePkg/MdePkg.dec
+
+          [LibraryClasses]
+            BaseLib
+            DebugLib
+            UefiBootServicesTableLib
+            UefiDriverEntryPoint
+
+          [Depex]
+            TRUE
+          EOF_INF
+          cat > ../edit_fw.py <<'EOF_PY'
+          import sys, re
+          diag = sys.argv[1] == 'diag'
+          def rw(path, fn):
+              s = open(path, 'rb').read().decode('utf-8')
+              s2 = fn(s)
+              assert s2 != s, 'no change in ' + path
+              open(path, 'wb').write(s2.encode('utf-8'))
+          def add_after(s, anchor_re, newline_text):
+              m = re.search(anchor_re, s)
+              assert m, 'anchor not found: ' + anchor_re
+              nl = '\r\n' if s[m.end()-2:m.end()] == '\r\n' else '\n'
+              return s[:m.end()] + newline_text.replace('\n', nl) + s[m.end():]
+          drv = ['ArmVirtPkg/Drivers/W10mBatteryDxe/W10mBatteryDxe.inf'] + (['ArmVirtPkg/Drivers/W10mTraceDxe/W10mTraceDxe.inf'] if diag else [])
+          rw('ArmVirtPkg/ArmVirtQemuWinRt.dsc', lambda s: add_after(s, r'  ArmVirtPkg/Drivers/W10mRngDxe/W10mRngDxe\.inf\r?\n', ''.join('  %s\n' % d for d in drv)))
+          rw('ArmVirtPkg/ArmVirtQemuWinRt.fdf', lambda s: add_after(s, r'  INF ArmVirtPkg/Drivers/W10mRngDxe/W10mRngDxe\.inf\r?\n', ''.join('  INF %s\n' % d for d in drv)))
+          if diag:   # the trace driver does not fit next to the Shell: drop the Shell from the flash image
+              rw('ArmVirtPkg/ArmVirtQemuWinRt.fdf', lambda s: re.sub(r'  INF ShellPkg/Application/Shell/Shell\.inf\r?\n', '', s))
+          print('edited for', 'diag' if diag else 'production')
+          EOF_PY
+          if [ "${{ inputs.firmware }}" = "diag" ]; then
+            mkdir -p ArmVirtPkg/Drivers/W10mTraceDxe
+            cp ../w10m/firmware-src/ArmVirtPkg/Drivers/W10mTraceDxe/* ArmVirtPkg/Drivers/W10mTraceDxe/
+          fi
+          python3 ../edit_fw.py "${{ inputs.firmware }}"
+
+      - name: Build the firmware
+        shell: bash
+        run: |
+          set -o pipefail
+          cd edk2
+          export GCC49_ARM_PREFIX=arm-linux-gnueabihf-
+          # old BaseTools / old toolchain flags: do not turn new-compiler warnings into errors
+          sed -i 's/ -Werror//g' BaseTools/Source/C/Makefiles/header.makefile
+          # Build the BaseTools C tools (GenFw, GenFv, ...) ourselves. Serial on purpose:
+          # a parallel make races on the bin/ directory and the Common library.
+          make -C BaseTools/Source/C > ../build.log 2>&1 || { tail -30 ../build.log; exit 1; }
+          test -x BaseTools/Source/C/bin/GenFw
+          set +e
+          source edksetup.sh BaseTools >> ../build.log 2>&1
+          set -e
+          tail -5 ../build.log
+          test -f Conf/tools_def.txt
+          sed -i 's/ -Werror//g' Conf/tools_def.txt
+          build -a ARM -t GCC49 -b RELEASE -p ArmVirtPkg/ArmVirtQemuWinRt.dsc 2>&1 | tee -a ../build.log
+          mkdir -p ../out
+          cp Build/ArmVirtQemuWinRt-ARM/RELEASE_GCC49/FV/QEMU_EFI.fd ../out/QEMU_EFI_BATT.fd
+          ls -l ../out
+
+      - name: Upload firmware
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: |
+            out/
+            build.log
+          if-no-files-found: warn
+
   boot:
+    needs: firmware
+    if: ${{ always() && (needs.firmware.result == 'success' || needs.firmware.result == 'skipped') }}
     runs-on: windows-latest
     timeout-minutes: 355
     steps:
@@ -32,6 +312,13 @@ jobs:
           repository: Blai234/windows10m
           ref: 2c09a4cad97fc434394efa82bcf06064e3c7b786
           path: w10m
+
+      - name: Get the built firmware
+        if: ${{ needs.firmware.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: firmware
+          path: fw
 
       - name: Disk space
         shell: pwsh
@@ -237,6 +524,8 @@ jobs:
           $qemu = "$work\tools\qemu-6.2.0-winrt-v3\qemu-system-arm.exe"
           $fwName = if ('${{ inputs.firmware }}' -eq 'production') { 'QEMU_EFI_W10M_1440x2560.fd' } else { 'QEMU_EFI_W10M_1440x2560_DIAG.fd' }
           $fw = "$run\firmware\$fwName"
+          $built = Join-Path (Get-Location) 'fw\out\QEMU_EFI_BATT.fd'
+          if (Test-Path $built) { $fw = $built; $fwName = 'built from source (fake battery driver)' }
           $rtc = (Get-Content "$work\RM1104-sdcard.json" -Raw | ConvertFrom-Json).Rtc
           "firmware=$fwName rtc=$rtc"
           $qargs = @('-M','virt,highmem=off','-cpu','cortex-a15','-smp','1','-m','2048',
@@ -267,6 +556,7 @@ jobs:
           path: |
             screens/
             efiesp-after/
+            fw/
             run/work/*.log
             run/work/*.txt
             run/build-out.log
