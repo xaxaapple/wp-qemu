@@ -5,7 +5,7 @@ on:
     inputs:
       minutes:
         description: "Max minutes to watch the VM (it stops earlier if the guest halts)"
-        default: "90"
+        default: "40"
       shot_interval:
         description: "Seconds between screenshots / status polls (CPU registers are sampled every 2nd poll)"
         default: "15"
@@ -735,7 +735,7 @@ jobs:
         shell: pwsh
         run: |
           @'
-          import socket, json, time, sys, os, hashlib, subprocess
+          import socket, json, time, sys, os, re, hashlib, subprocess, threading
           from PIL import Image
           outdir, minutes, interval, pid = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
           PORT = 49552
@@ -748,7 +748,7 @@ jobs:
           class Q:
               def __init__(self):
                   self.s = socket.create_connection(('127.0.0.1', PORT), timeout=10)
-                  self.s.settimeout(120)
+                  self.s.settimeout(30)
                   self.f = self.s.makefile('rw', encoding='utf-8')
                   self.f.readline()
                   self.cmd('qmp_capabilities')
@@ -769,14 +769,17 @@ jobs:
           log = open(os.path.join(outdir, 'status.log'), 'a', buffering=1)
           q = None
           # wait for QEMU (the image build comes first and takes several minutes)
-          while q is None and time.time() - t0 < 45 * 60:
+          while q is None and time.time() - t0 < 15 * 60:
               try: q = Q()
               except Exception:
                   if not alive(pid): print('runner script ended before QEMU came up'); sys.exit(0)
                   time.sleep(10)
           if q is None: print('QMP never came up'); sys.exit(0)
           n = 0; last = None; halted = 0; tick = 0
+          # hard stop: whatever a QMP call is doing, the watcher ends 45 s after its deadline
+          threading.Timer(minutes * 60 + 45, lambda: (print('watchdog: time is up'), os._exit(0))).start()
           regs = open(os.path.join(outdir, 'regs.log'), 'a', buffering=1)
+          blk = open(os.path.join(outdir, 'blockstats.log'), 'a', buffering=1)
           deadline = time.time() + minutes * 60
           while time.time() < deadline:
               try:
@@ -786,7 +789,17 @@ jobs:
                   tick += 1
                   if tick % 2 == 0:   # sample the guest CPU: is the kernel making progress, spinning or idle?
                       r = q.cmd('human-monitor-command', {'command-line': 'info registers'})
-                      regs.write(f'=== {time.strftime("%H:%M:%S")} (+{int((time.time()-t0)/60)} min)\n{r.get("return", r)}\n')
+                      txt = str(r.get('return', r))
+                      bs = q.cmd('human-monitor-command', {'command-line': 'info blockstats'})   # is the guest still reading its disk?
+                      blk.write(f'=== {time.strftime("%H:%M:%S")} (+{int((time.time()-t0)/60)} min)\n{bs.get("return", bs)}\n')
+                      regs.write(f'=== {time.strftime("%H:%M:%S")} (+{int((time.time()-t0)/60)} min)\n{txt}\n')
+                      if tick <= 6:   # first samples only: code around PC and the top of the stack, to identify the module
+                          mpc = re.search(r'R15=([0-9a-f]{8})', txt); msp = re.search(r'R13=([0-9a-f]{8})', txt)
+                          if mpc and msp:
+                              pc = int(mpc.group(1), 16) & ~1; sp = int(msp.group(1), 16)
+                              for cmd in (f'x/160xh {pc - 0x100:#x}', f'x/64xw {sp:#x}'):
+                                  r2 = q.cmd('human-monitor-command', {'command-line': cmd})
+                                  regs.write(f'--- {cmd}\n{r2.get("return", r2)}\n')
                   ppm = os.path.abspath(os.path.join(outdir, 'tmp.ppm')).replace('\\', '/')
                   r = q.cmd('screendump', {'filename': ppm})
                   if 'error' in r: log.write(f'screendump error {r}\n')
@@ -890,9 +903,12 @@ jobs:
             '-drive',"id=phone,if=sd,format=raw,cache=writeback,file=$work\RM1104-sdcard.img",
             '-rtc',"base=$rtc,clock=vm",'-serial',"file:$work\serial-boot.log",'-display','none',
             '-qmp','tcp:127.0.0.1:49552,server=on,wait=off',
-            '-no-reboot','-no-shutdown','-d','unimp,guest_errors','-D',"$work\qemu-debug.log")
+            '-no-reboot','-no-shutdown','-d','unimp,guest_errors','-D',"$work\qemu-debug.log",
+            '-trace','"arm_gt_*"','-trace','gic_acknowledge_irq','-trace','gic_set_irq','-trace','gic_enable_irq','-trace','gic_disable_irq')
           $proc = Start-Process $qemu -ArgumentList $qargs -PassThru -WindowStyle Hidden -RedirectStandardError "$work\qemu-stderr.log"
-          python watcher.py screens ${{ inputs.minutes }} ${{ inputs.shot_interval }} $proc.Id
+          $w = Start-Process python -ArgumentList 'watcher.py','screens','${{ inputs.minutes }}','${{ inputs.shot_interval }}',"$($proc.Id)" -PassThru -NoNewWindow
+          $limitMs = ([int]'${{ inputs.minutes }}' + 4) * 60 * 1000
+          if (-not $w.WaitForExit($limitMs)) { "watcher overran, killing it"; $w.Kill() }
           Get-Process qemu-system-arm -ErrorAction SilentlyContinue | Stop-Process -Force
           Start-Sleep 3
           "--- serial tail ---"
