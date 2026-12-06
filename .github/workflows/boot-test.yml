@@ -5,10 +5,10 @@ on:
     inputs:
       minutes:
         description: "Max minutes to watch the VM (it stops earlier if the guest halts)"
-        default: "30"
+        default: "90"
       shot_interval:
-        description: "Seconds between screenshots"
-        default: "10"
+        description: "Seconds between screenshots / status polls (CPU registers are sampled every 2nd poll)"
+        default: "15"
       firmware:
         description: "UEFI firmware: diag (traces LoadImage/ExitBootServices/ResetSystem to serial) or production"
         type: choice
@@ -775,13 +775,18 @@ jobs:
                   if not alive(pid): print('runner script ended before QEMU came up'); sys.exit(0)
                   time.sleep(10)
           if q is None: print('QMP never came up'); sys.exit(0)
-          n = 0; last = None; halted = 0
+          n = 0; last = None; halted = 0; tick = 0
+          regs = open(os.path.join(outdir, 'regs.log'), 'a', buffering=1)
           deadline = time.time() + minutes * 60
           while time.time() < deadline:
               try:
                   st = q.cmd('query-status')
                   log.write(f'{time.strftime("%H:%M:%S")} {json.dumps(st)}\n')
                   halted = halted + 1 if st.get('return', {}).get('status') != 'running' else 0
+                  tick += 1
+                  if tick % 2 == 0:   # sample the guest CPU: is the kernel making progress, spinning or idle?
+                      r = q.cmd('human-monitor-command', {'command-line': 'info registers'})
+                      regs.write(f'=== {time.strftime("%H:%M:%S")} (+{int((time.time()-t0)/60)} min)\n{r.get("return", r)}\n')
                   ppm = os.path.abspath(os.path.join(outdir, 'tmp.ppm')).replace('\\', '/')
                   r = q.cmd('screendump', {'filename': ppm})
                   if 'error' in r: log.write(f'screendump error {r}\n')
