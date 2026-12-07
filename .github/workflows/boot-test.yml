@@ -779,7 +779,6 @@ jobs:
           # hard stop: whatever a QMP call is doing, the watcher ends 45 s after its deadline
           threading.Timer(minutes * 60 + 45, lambda: (print('watchdog: time is up'), os._exit(0))).start()
           regs = open(os.path.join(outdir, 'regs.log'), 'a', buffering=1)
-          blk = open(os.path.join(outdir, 'blockstats.log'), 'a', buffering=1)
           deadline = time.time() + minutes * 60
           while time.time() < deadline:
               try:
@@ -790,8 +789,6 @@ jobs:
                   if tick % 2 == 0:   # sample the guest CPU: is the kernel making progress, spinning or idle?
                       r = q.cmd('human-monitor-command', {'command-line': 'info registers'})
                       txt = str(r.get('return', r))
-                      bs = q.cmd('human-monitor-command', {'command-line': 'info blockstats'})   # is the guest still reading its disk?
-                      blk.write(f'=== {time.strftime("%H:%M:%S")} (+{int((time.time()-t0)/60)} min)\n{bs.get("return", bs)}\n')
                       regs.write(f'=== {time.strftime("%H:%M:%S")} (+{int((time.time()-t0)/60)} min)\n{txt}\n')
                       if tick <= 6:   # first samples only: code around PC and the top of the stack, to identify the module
                           mpc = re.search(r'R15=([0-9a-f]{8})', txt); msp = re.search(r'R13=([0-9a-f]{8})', txt)
@@ -821,7 +818,7 @@ jobs:
               time.sleep(interval)
           print('watcher finished, screenshots:', n)
           '@ | Set-Content -Encoding UTF8 watcher.py
-          python -m pip install --quiet pillow pyfatfs "setuptools<82"
+          python -m pip install --quiet pillow pyfatfs "setuptools<82" dissect.ntfs
 
       - name: Write EFIESP helper
         shell: pwsh
@@ -914,12 +911,76 @@ jobs:
           "--- serial tail ---"
           Get-Content "$work\serial-boot.log" -Tail 80 -ErrorAction SilentlyContinue
 
+      - name: Write guest-activity helper
+        shell: pwsh
+        run: |
+          @'
+          import sys, os, struct, datetime, re, fnmatch
+          from dissect.ntfs import NTFS
+          from dissect.util.stream import RangeStream
+
+          img, out = sys.argv[1], sys.argv[2]
+          lo = datetime.datetime.fromisoformat(sys.argv[3] if len(sys.argv) > 3 else '2015-11-05').replace(tzinfo=datetime.timezone.utc)
+          hi = datetime.datetime(2017, 1, 1, tzinfo=datetime.timezone.utc)   # guest clock starts at 2015-11-05; the offline fixes carry the real (2026) date
+          os.makedirs(out, exist_ok=True)
+
+          def partition(name):
+              with open(img, 'rb') as f:
+                  f.seek(512); h = f.read(92)
+                  lba, n, sz = struct.unpack('<QII', h[72:88]); f.seek(lba * 512)
+                  for _ in range(n):
+                      e = f.read(sz)
+                      if e[:16] == b'\0' * 16: continue
+                      if e[56:128].decode('utf-16le').rstrip('\0') == name:
+                          first, last = struct.unpack('<QQ', e[32:48]); return first * 512, (last - first + 1) * 512
+              raise SystemExit(name + ' partition not found')
+
+          off, size = partition('MainOS')
+          fh = RangeStream(open(img, 'rb'), off, size)
+          ntfs = NTFS(fh)
+
+          WANT = ('*.evtx', '*setupapi*.log', 'ntbtlog.txt', 'bootstat.dat', '*.etl', '*.log', '*.txt', '*.dmp')
+          rows, skipped, copied, total = [], 0, 0, 0
+          for r in ntfs.mft.segments():
+              try:
+                  if not r.is_file(): continue
+                  mt = r.attributes.STANDARD_INFORMATION[0].last_modification_time
+                  if not (lo <= mt < hi): continue
+                  path = r.full_path().replace('\\', '/'); sz = r.size()
+              except Exception:
+                  skipped += 1; continue
+              rows.append((mt, sz, path))
+              base = path.rsplit('/', 1)[-1].lower()
+              if any(fnmatch.fnmatch(base, w) for w in WANT) and sz < 30_000_000 and total < 120_000_000:
+                  try:
+                      data = r.open().read(sz)
+                      dst = os.path.join(out, 'files', path.replace('/', '__').replace('\\', '__'))
+                      os.makedirs(os.path.dirname(dst), exist_ok=True)
+                      open(dst, 'wb').write(data); copied += 1; total += len(data)
+                  except Exception as e:
+                      rows.append((mt, -1, path + '   [could not read: %r]' % (e,)))
+
+          rows.sort()
+          with open(os.path.join(out, 'guest-modified-files.txt'), 'w', encoding='utf-8') as o:
+              o.write(f'files on MainOS modified by the guest (mtime between {lo.date()} and 2017): {len(rows)}; unreadable records: {skipped}; copied: {copied} ({total} bytes)\n')
+              for mt, sz, path in rows[:6000]:
+                  o.write(f'{mt:%Y-%m-%d %H:%M:%S}  {sz:>10}  {path}\n')
+          print('guest-modified files:', len(rows), '| copied:', copied)
+          '@ | Set-Content -Encoding UTF8 guest_diag.py
+
       - name: Dump EFIESP after the run
         if: always()
         shell: pwsh
         run: |
           $run = (Resolve-Path run).Path
           if (Test-Path "$run\work\RM1104-sdcard.img") { python esp_tool.py "$run\work\RM1104-sdcard.img" dump efiesp-after }
+
+      - name: Read what the guest wrote to its disk
+        if: always()
+        shell: pwsh
+        run: |
+          $run = (Resolve-Path run).Path
+          if (Test-Path "$run\work\RM1104-sdcard.img") { python guest_diag.py "$run\work\RM1104-sdcard.img" guest-diag }
 
       - name: Upload logs and screenshots
         if: always()
@@ -929,6 +990,7 @@ jobs:
           path: |
             screens/
             efiesp-after/
+            guest-diag/
             fw/
             run/work/*.log
             run/work/*.txt
