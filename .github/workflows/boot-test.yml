@@ -5,7 +5,7 @@ on:
     inputs:
       minutes:
         description: "Max minutes to watch the VM (it stops earlier if the guest halts)"
-        default: "40"
+        default: "12"
       shot_interval:
         description: "Seconds between screenshots / status polls (CPU registers are sampled every 2nd poll)"
         default: "15"
@@ -901,7 +901,8 @@ jobs:
             '-rtc',"base=$rtc,clock=vm",'-serial',"file:$work\serial-boot.log",'-display','none',
             '-qmp','tcp:127.0.0.1:49552,server=on,wait=off',
             '-no-reboot','-no-shutdown','-d','unimp,guest_errors','-D',"$work\qemu-debug.log",
-            '-trace','"arm_gt_*"','-trace','gic_acknowledge_irq','-trace','gic_set_irq','-trace','gic_enable_irq','-trace','gic_disable_irq')
+            '-trace','"arm_gt_*"','-trace','gic_acknowledge_irq','-trace','gic_set_irq','-trace','gic_enable_irq','-trace','gic_disable_irq',
+            '-trace','"blk_co_p*"')   # every disk read/write the guest makes (offset+length): shows which files it loaded last
           $proc = Start-Process $qemu -ArgumentList $qargs -PassThru -WindowStyle Hidden -RedirectStandardError "$work\qemu-stderr.log"
           $w = Start-Process python -ArgumentList 'watcher.py','screens','${{ inputs.minutes }}','${{ inputs.shot_interval }}',"$($proc.Id)" -PassThru -NoNewWindow
           $limitMs = ([int]'${{ inputs.minutes }}' + 4) * 60 * 1000
